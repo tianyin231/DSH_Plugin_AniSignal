@@ -20,9 +20,9 @@ import {
   VERSION,
 } from '../lib/config.js';
 import { AniSignalService } from '../lib/index.js';
-import { OutboundDispatcher } from '../lib/senders.js';
+import { imageSendTimeoutMs, OutboundDispatcher } from '../lib/senders.js';
 import { SessionResolver } from '../lib/session-resolver.js';
-import { renderNotification, sanitizeShortIntro } from '../lib/template.js';
+import { isCardBrief, renderNotification, sanitizeShortIntro } from '../lib/template.js';
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'anisignal-dsh-test-'));
@@ -51,9 +51,12 @@ test('tools: all model-facing schemas pass standard JSON Schema validation', () 
   }
 });
 
-test('release: package and runtime versions match', () => {
+test('release: package, lockfile, and runtime versions match', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const lockfile = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
   assert.equal(manifest.version, VERSION);
+  assert.equal(lockfile.version, VERSION);
+  assert.equal(lockfile.packages[''].version, VERSION);
 });
 
 test('config: toServerTarget, secret preservation, and applySubscription', () => {
@@ -559,4 +562,111 @@ test('client.js: registers module with window.__ModuleLoader__ and mounts settin
   assert.equal(registered[0].meta.id, 'anisignal');
   assert.equal(registered[1].meta.id, 'anisignal-updates');
   assert.equal(registered[1].comp({ subject: { kind: 'bundle', pkg: { name: 'another-plugin' } } }), null);
+});
+
+test('v1.18.0 parity: bounded image send timeout and all_scope_query passthrough', async () => {
+  assert.equal(imageSendTimeoutMs(0), 25_000);
+  assert.equal(imageSendTimeoutMs(1), 50_000);
+  assert.equal(imageSendTimeoutMs(9), 90_000);
+
+  await withTempDir(async (dir) => {
+    const queryBodies = [];
+    const service = new AniSignalService(
+      null,
+      { tools_key: 'tok_test_1234', targets: [{ name: '测试群', umo: 'dsh_onebot:GroupMessage:888', enabled: true }] },
+      {
+        configPath: join(dir, 'config.json'),
+        fetchImpl: async (url, init) => {
+          if (url.endsWith('/api/bot/query')) {
+            queryBodies.push(JSON.parse(init.body));
+            return new Response(JSON.stringify({ text: '原神公告', items: [] }), { status: 200 });
+          }
+          if (url.endsWith('/api/bot/context')) {
+            return new Response(JSON.stringify({ recent_notifications: [] }), { status: 200 });
+          }
+          return new Response('{}', { status: 200 });
+        },
+      },
+    );
+    service.catalog = { features: { all_scope_query: true }, channels: {} };
+    service.targets = { 'dsh_onebot:GroupMessage:888': { enabled: true, tools: ['digest', 'news', 'codes'] } };
+
+    const peer = { umo: 'dsh_onebot:GroupMessage:888', actorId: '10086' };
+    await service.executeQueryTool(peer, 'news', '原神');
+    await service.executeQueryTool(peer, 'codes', '原神');
+    await service.executeQueryTool(peer, 'digest', '');
+    await service.executeQueryTool(peer, 'digest', '原神');
+
+    assert.equal(queryBodies[0].scope, 'all');
+    assert.equal(queryBodies[1].scope, 'all');
+    assert.equal(queryBodies[2].scope, undefined);
+    assert.equal(queryBodies[3].scope, 'all');
+
+    service.sessionResolver = { resolve: () => peer };
+    const section = await service.buildPromptSection({});
+    assert.ok(section.includes('全站公开情报'));
+    assert.ok(section.includes('联网核实'));
+  });
+});
+
+test('v1.18.1 parity: calendar {items} fallback, newline trim, and compact AI news card', async () => {
+  const calBody = '接下来 24 小时，有 2 项活动或卡池截止：\n· 碧蓝航线 今天 23:59 截止：满赠活动';
+  const calMsg = renderNotification(
+    {
+      kind: 'calendar',
+      body: calBody,
+      images: [],
+      brief: {
+        mode: 'calendar',
+        title: '日程提醒',
+        items: [{ title: '日程提醒', summary: '2 项活动或卡池截止', calendar_entries: [], sources: [] }],
+      },
+    },
+    {
+      notification_template: '{intro}\n\n{items}',
+      notification_item_template: '{index}. {title}\n{summary}\n发布时间：{time}\n来源：{source}\n{images}',
+    },
+    '提醒一下。',
+  );
+  assert.equal(calMsg.text, `提醒一下。\n\n${calBody}`);
+  assert.ok(!calMsg.text.includes('发布时间：'));
+
+  const multiNoImg = renderNotification(
+    {
+      kind: 'updates',
+      body: 'fallback',
+      images: [],
+      brief: {
+        mode: 'updates',
+        items: [
+          { title: '第一条', summary: '摘要一', sources: [{ source: '甲' }] },
+          { title: '第二条', summary: '摘要二', sources: [{ source: '乙' }] },
+        ],
+      },
+    },
+    {
+      notification_template: '{intro}\n\n{items}',
+      notification_item_template: '{index}. {title}\n来源：{source}\n{images}',
+    },
+    '开场。',
+  );
+  assert.ok(!multiNoImg.text.includes('\n\n\n'));
+
+  const aiBrief = {
+    mode: 'updates',
+    compact_news: true,
+    title: 'AI 快讯',
+    date: '12/17',
+    omitted_count: 4,
+    items: [
+      { title: 'AI 标题 1', source_label: 'TechCrunch · AI', published_label: '发布：12/17 09:09', news: { kind: 'report' } },
+      { title: 'AI 标题 2', source_label: 'X @demo', published_label: '发布：12/17 08:20', news: { kind: 'rumor' } },
+    ],
+  };
+  assert.equal(isCardBrief(aiBrief), true);
+  assert.equal(isCardBrief({ ...aiBrief, items: aiBrief.items.slice(0, 1) }), false);
+  const svg = buildBriefCardSvg(aiBrief);
+  assert.ok(svg.includes('AI 快讯 · 2 条'));
+  assert.ok(svg.includes('待核实 · X @demo'));
+  assert.ok(svg.includes('另有 4 条未列出'));
 });
